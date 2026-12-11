@@ -1,0 +1,16 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Executables & OS artifacts
+*.exe
+.DS_Store

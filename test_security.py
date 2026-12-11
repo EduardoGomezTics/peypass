@@ -1,0 +1,215 @@
+"""Pruebas rápidas de seguridad P0/P1 para main.py (sin red real ni broker MQTT)."""
+import hashlib
+import hmac
+import json
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fastapi.testclient import TestClient  # noqa: E402
+import main  # noqa: E402
+
+SECRET = "whsec_test_secret"
+PIN = "482913"
+
+published = []
+
+
+def fake_publish(topic, payload, qos=0, retain=False):
+    published.append({"topic": topic, "payload": json.loads(payload), "qos": qos, "retain": retain})
+    info = MagicMock()
+    info.rc = 0
+    return info
+
+
+def pey_mock(qr='{"TYP":20,"v":{"DEV":"ABC"},"AMO":0.01}'):
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {"data": {"qr": "data:image/png;base64,AAAAAAAAAAAAAAA", "qrData": qr}}
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.post = AsyncMock(return_value=resp)
+    return client
+
+
+def sign(body: bytes, ts: str | None = None) -> str:
+    msg = (ts.encode() + b"." + body) if ts else body
+    return hmac.new(SECRET.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def webhook_body(tx="TX-1", amount=0.01, num_ref=""):
+    return json.dumps({
+        "type": "codi.qr.payment_received",
+        "amount": amount,
+        "transactionId": tx,
+        "numRef": num_ref,
+    }).encode()
+
+
+def run_all() -> int:
+    results = []
+
+    def check(name, cond, extra=""):
+        results.append((name, bool(cond)))
+        print(("PASS " if cond else "FAIL ") + name + (f"  -> {extra}" if (extra and not cond) else ""))
+
+    with patch.object(main.mqtt_client, "connect"), \
+         patch.object(main.mqtt_client, "loop_start"), \
+         patch.object(main.mqtt_client, "loop_stop"), \
+         patch.object(main.mqtt_client, "disconnect"), \
+         patch.object(main.mqtt_client, "is_connected", return_value=True), \
+         patch.object(main.mqtt_client, "publish", side_effect=fake_publish), \
+         patch.object(main, "PEY_API_KEY", "sk_test_dummy"), \
+         patch.object(main, "PEY_WEBHOOK_SECRET", SECRET), \
+         patch.object(main, "ADMIN_PIN", PIN), \
+         patch.object(main.httpx, "AsyncClient", side_effect=lambda *a, **k: pey_mock()):
+        main._mqtt_connected_event.set()
+        with TestClient(main.app) as c:
+            # ---- /health
+            r = c.get("/health")
+            check("health 200 + payload exacto", r.status_code == 200 and r.json() == {
+                "status": "ok", "service": "peypass-api", "mqtt_connected": True}, r.text)
+
+            # ---- panel
+            r = c.get("/")
+            check("panel incluye campo PIN y X-Admin-Pin", r.status_code == 200 and 'id="admin-pin"' in r.text
+                  and "X-Admin-Pin" in r.text and "Generando QR..." in r.text)
+
+            # ---- generar-cobro: PIN
+            r = c.post("/api/generar-cobro")
+            check("cobro sin PIN -> 401", r.status_code == 401 and r.json() == {"detail": "No autorizado"}, r.text)
+            r = c.post("/api/generar-cobro", headers={"X-Admin-Pin": "000000"})
+            check("cobro PIN inválido -> 401", r.status_code == 401, r.text)
+
+            main._ultimo_cobro_ts = None
+            published.clear()
+            r = c.post("/api/generar-cobro", headers={"X-Admin-Pin": PIN})
+            data = r.json()
+            num_ref = data.get("numRef")
+            check("cobro PIN válido -> 200 qr_enviado_a_tft", r.status_code == 200 and data["status"] == "qr_enviado_a_tft", r.text)
+            check("cobro registrado en cobros_activos", main.cobros_activos.get(num_ref, {}).get("status") == "COBRO_GENERADO")
+            p = published[-1]
+            check("MQTT NUEVO_QR con cmd_id(12), qos=1, retain=False, token",
+                  p["qos"] == 1 and p["retain"] is False and len(p["payload"]["cmd_id"]) == 12
+                  and p["payload"]["token"] == main.MQTT_SECRET_TOKEN and not p["payload"]["qr_data"].startswith("data:image/"), p)
+
+            # ---- rate limit
+            r = c.post("/api/generar-cobro", headers={"X-Admin-Pin": PIN})
+            check("rate limit -> 429 con Retry-After", r.status_code == 429 and "retry-after" in r.headers, r.text)
+            main._ultimo_cobro_ts = time.monotonic() - 3.1
+            r = c.post("/api/generar-cobro", headers={"X-Admin-Pin": PIN})
+            check("tras 3 s vuelve a permitir -> 200", r.status_code == 200, r.text)
+
+            # ---- limpieza de cobros > 30 min
+            main.cobros_activos["OLD01"] = {"numRef": "OLD01", "amount": 0.01, "created_at": time.time() - 31 * 60, "status": "COBRO_GENERADO"}
+            main._ultimo_cobro_ts = None
+            c.post("/api/generar-cobro", headers={"X-Admin-Pin": PIN})
+            check("cobros > 30 min se purgan", "OLD01" not in main.cobros_activos)
+
+            # ---- webhook firma
+            body = webhook_body("TX-SIG-1", num_ref=num_ref)
+            r = c.post("/webhook/pey", content=body, headers={"Content-Type": "application/json"})
+            check("webhook sin firma -> 401", r.status_code == 401, r.text)
+            r = c.post("/webhook/pey", content=body, headers={"webhook-signature": "v1=" + "0" * 64})
+            check("webhook firma inválida -> 401", r.status_code == 401, r.text)
+            tampered = webhook_body("TX-SIG-1", amount=999, num_ref=num_ref)
+            r = c.post("/webhook/pey", content=tampered, headers={"webhook-signature": sign(body)})
+            check("webhook cuerpo alterado -> 401", r.status_code == 401, r.text)
+
+            published.clear()
+            r = c.post("/webhook/pey", content=body, headers={"webhook-signature": "v1=" + sign(body)})
+            d = r.json()
+            check("webhook firma v1=<hex> válida -> torniquete_abierto", r.status_code == 200 and d["accion"] == "torniquete_abierto", r.text)
+            check("estado numRef -> APERTURA_SOLICITADA", main.cobros_activos[num_ref]["status"] == "APERTURA_SOLICITADA"
+                  and d["cobro_status"] == "APERTURA_SOLICITADA")
+            pa = published[-1]["payload"]
+            check("MQTT ABRIR mantiene estructura ESP32 + cmd_id",
+                  pa["accion"] == "ABRIR" and pa["tx_id"] == "TX-SIG-1" and pa["monto"] == 0.01 and len(pa["cmd_id"]) == 12)
+
+            # ---- duplicado
+            published.clear()
+            r = c.post("/webhook/pey", content=body, headers={"webhook-signature": sign(body)})
+            check("webhook duplicado (firma <hex>) -> duplicado_ignorado sin publicar",
+                  r.status_code == 200 and r.json()["accion"] == "duplicado_ignorado" and not published, r.text)
+
+            # ---- formato t=<ts>,v1=<hex>
+            body2 = webhook_body("TX-TS-1")
+            ts = str(int(time.time()))
+            r = c.post("/webhook/pey", content=body2, headers={"webhook-signature": f"t={ts},v1={sign(body2, ts)}"})
+            check("webhook t=<ts>,v1=<hex> válido -> 200", r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+            old_ts = str(int(time.time()) - 3600)
+            body3 = webhook_body("TX-TS-OLD")
+            r = c.post("/webhook/pey", content=body3, headers={"webhook-signature": f"t={old_ts},v1={sign(body3, old_ts)}"})
+            check("webhook timestamp vencido -> 401", r.status_code == 401, r.text)
+
+            # ---- validaciones de payload
+            for name, payload, code in [
+                ("amount < 0.01 -> 422", {"type": "codi.qr.payment_received", "amount": 0.001, "transactionId": "TX-A"}, 422),
+                ("amount no numérico -> 422", {"type": "codi.qr.payment_received", "amount": "abc", "transactionId": "TX-B"}, 422),
+                ("amount booleano -> 422", {"type": "codi.qr.payment_received", "amount": True, "transactionId": "TX-C"}, 422),
+                ("sin transactionId -> 422", {"type": "codi.qr.payment_received", "amount": 0.01}, 422),
+            ]:
+                b = json.dumps(payload).encode()
+                r = c.post("/webhook/pey", content=b, headers={"webhook-signature": sign(b)})
+                check(name, r.status_code == code, r.text)
+            b = json.dumps({"type": "otro.evento"}).encode()
+            r = c.post("/webhook/pey", content=b, headers={"webhook-signature": sign(b)})
+            check("otro type -> 200 evento_ignorado", r.status_code == 200 and r.json()["accion"] == "evento_ignorado", r.text)
+
+            # ---- idempotencia acotada a 500
+            for i in range(600):
+                main._registrar_pago(f"BULK-{i}")
+            check("pagos_procesados acotado a 500", len(main.pagos_procesados) == 500 and "BULK-0" not in main.pagos_procesados)
+
+            # ---- fallo MQTT libera el transactionId para reintento
+            def failing_publish(*a, **k):
+                info = MagicMock()
+                info.rc = 4
+                return info
+            with patch.object(main.mqtt_client, "publish", side_effect=failing_publish):
+                b = webhook_body("TX-FAIL")
+                r = c.post("/webhook/pey", content=b, headers={"webhook-signature": sign(b)})
+            check("MQTT caído -> 503 y transactionId liberado", r.status_code == 503 and "TX-FAIL" not in main.pagos_procesados, r.text)
+
+            # ---- simulación desde panel
+            r = c.post("/api/simular-pago", json={"transactionId": "SIM-1"})
+            check("simular sin PIN -> 401", r.status_code == 401, r.text)
+            r = c.post("/api/simular-pago", json={"transactionId": "SIM-1"}, headers={"X-Admin-Pin": PIN})
+            check("simular con PIN -> torniquete_abierto", r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+        # ---- simulación bloqueada si hay firma pero no PIN
+        with patch.object(main, "ADMIN_PIN", ""):
+            with TestClient(main.app) as c:
+                r = c.post("/api/simular-pago", json={})
+                check("simular con firma activa y sin ADMIN_PIN -> 403", r.status_code == 403, r.text)
+
+    # ---- modo local: sin PIN ni secreto
+    with patch.object(main.mqtt_client, "connect"), \
+         patch.object(main.mqtt_client, "loop_start"), \
+         patch.object(main.mqtt_client, "loop_stop"), \
+         patch.object(main.mqtt_client, "disconnect"), \
+         patch.object(main.mqtt_client, "is_connected", return_value=True), \
+         patch.object(main.mqtt_client, "publish", side_effect=fake_publish), \
+         patch.object(main, "PEY_WEBHOOK_SECRET", ""), \
+         patch.object(main, "ADMIN_PIN", ""):
+        with TestClient(main.app) as c:
+            b = webhook_body("TX-LOCAL")
+            r = c.post("/webhook/pey", content=b, headers={"Content-Type": "application/json"})
+            check("modo local sin secreto: webhook sin firma -> 200", r.status_code == 200, r.text)
+
+    # ---- logs no exponen el token MQTT
+    src = Path(main.__file__).read_text(encoding="utf-8")
+    check("log de publish redacta token", '"token": "***"' in src)
+
+    failed = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(failed)}/{len(results)} pruebas OK")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_all())
