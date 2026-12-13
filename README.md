@@ -6,6 +6,8 @@
 
 **PeyPass** es una plataforma IoT + Fintech de acceso físico automatizado (*Pay-to-Enter*) desarrollada para el **Hackatón México 2026**. Permite cobrar tarifas de acceso sin comisiones (**0% comisión · liquidación inmediata vía CoDi / Banxico**) integrando la API y Webhooks de **Pey** con un torniquete físico gobernado por un **ESP32** (pantalla TFT con QR dinámico, servomotor de barrera y alerta sonora buzzer) a través de **MQTT**.
 
+**Hardware de referencia:** módulo **ESP32-32U** (ESP32-WROOM-32U, antena externa) con pantalla TFT, servomotor y buzzer.
+
 ---
 
 ## Arquitectura del Sistema
@@ -17,23 +19,26 @@ sequenceDiagram
     participant API as FastAPI (peypass-api)
     participant Pey as API & Webhooks Pey (CoDi)
     participant MQTT as Broker MQTT (QoS 1)
-    participant ESP32 as ESP32 (TFT + Servo + Buzzer)
+    participant ESP32 as ESP32-32U (TFT + Servo + Buzzer)
 
-    Panel->>API: POST /api/generar-cobro
+    Panel->>API: POST /api/generar-cobro (X-Admin-Pin)
     API->>Pey: POST https://api.pey.mx/codi/qr ($0.01 MXN)
-    Pey-->>API: JSON con cadena CoDi QR
+    Pey-->>API: JSON con cadena CoDi QR (+ codiQrId)
+    API->>API: Registra cobro pendiente (numRef, codiQrId, monto, TTL 15 min)
     API->>MQTT: Publish NUEVO_QR (qr_data)
     MQTT-->>ESP32: Renderiza QR dinámico en pantalla TFT
     Usuario->>ESP32: Escanea QR CoDi con su app bancaria
-    Pey->>API: POST /webhook/pey (codi.qr.payment_received)
-    API->>MQTT: Publish ABRIR (tx_id, monto)
+    Pey->>API: POST /webhook/pey (Standard Webhooks firmado)
+    API->>API: Valida firma, JSON (Pydantic) y consume el cobro de forma atómica
+    API->>MQTT: Publish ABRIR (tx_id, monto, cmd_id)
     MQTT-->>ESP32: Pantalla verde + Buzzer + Apertura de Servo
 ```
 
 ### Componentes principales
-- **Backend & Panel Web (`main.py`):** Servicio asíncrono en **FastAPI** con gestión moderna de ciclo de vida (`lifespan`), reconexión automática MQTT, extracción recursiva de payloads CoDi (filtrando imágenes `data:image/` Base64 para proteger el buffer del microcontrolador), protección por `ADMIN_PIN` (`X-Admin-Pin`), rate limiting, validación criptográfica HMAC-SHA256 de webhooks (`webhook-signature`), control de idempotencia acotado y panel de control con telemetría en tiempo real.
-- **Identidad Visual (`static/`):** Activos vectoriales SVG optimizados (`favicon.svg`, `logo-full-dark.svg`, `logo-full-light.svg`) servidos desde `/static`.
-- **Hardware IoT (ESP32):** Suscrito al tópico MQTT con QoS 1 para renderizar el código QR CoDi en pantalla TFT y accionar el servomotor y buzzer al confirmar la liquidación.
+- **Backend & Panel Web (`main.py`):** Servicio asíncrono en **FastAPI** con `lifespan`, reconexión automática MQTT y extracción recursiva del payload CoDi (filtrando imágenes `data:image/` Base64 para proteger el buffer del microcontrolador).
+- **Seguridad:** arranque seguro en producción, `ADMIN_PIN` con bloqueo por intentos fallidos, rate limit de 3 s, webhooks **Standard Webhooks** estrictos, validación con **Pydantic** (`Decimal`), límite de 64 KB, vínculo atómico *un pago = un QR* y logs/respuestas sanitizados (sin `clabe`, `bankCode` ni `metadata`).
+- **Identidad Visual (`static/`):** Activos vectoriales SVG (`favicon.svg`, `logo-full-dark.svg`, `logo-full-light.svg`) servidos desde `/static`.
+- **Hardware IoT (ESP32-32U):** Suscrito al tópico MQTT con QoS 1 para renderizar el QR CoDi en pantalla TFT y accionar el servomotor y buzzer al recibir la orden `ABRIR`.
 
 ---
 
@@ -48,24 +53,28 @@ pey/
 ├── .env.example             # Plantilla segura de variables de entorno
 ├── .gitignore               # Reglas de exclusión para Git
 ├── main.py                  # Aplicación FastAPI + Cliente MQTT + UI Web
-├── Procfile                 # Comando de arranque para Render / Railway
+├── Procfile                 # Comando de arranque (Railway / Heroku-style)
 ├── README.md                # Documentación del proyecto
 ├── requirements.txt         # Dependencias de producción
-└── test_security.py         # Suite de pruebas unitarias de seguridad P0/P1
+└── test_security.py         # Suite de pruebas de seguridad (sin red ni broker real)
 ```
 
 ---
 
 ## Variables de Entorno
 
-Copia `.env.example` o exporta las siguientes variables en tu entorno local o panel de Render/Railway (nunca subas llaves reales al repositorio):
+Copia `.env.example` o exporta estas variables en tu entorno local o en el panel de Render/Railway (**nunca subas llaves reales al repositorio**):
 
-| Variable | Requerida | Descripción |
+| Variable | Producción | Descripción |
 | :--- | :---: | :--- |
-| `PEY_API_KEY` | Sí | Llave secreta de API de Pey (`Bearer`) para generar cobros CoDi en `https://api.pey.mx/codi/qr`. |
-| `PEY_WEBHOOK_SECRET` | Recomendada (Prod) | Secreto para validar la firma HMAC-SHA256 (`webhook-signature`) en `POST /webhook/pey`. |
-| `ADMIN_PIN` | Recomendada (Prod) | PIN de operador exigido en el header `X-Admin-Pin` para `POST /api/generar-cobro` y `POST /api/simular-pago` (vacío en local = sin PIN). |
-| `MQTT_SECRET_TOKEN` | Recomendada (Prod) | Token compartido incluido en cada comando JSON hacia el firmware del ESP32 por MQTT. |
+| `ENV` | Recomendada | `production` activa el arranque estricto. En Render, `RENDER=true` ya lo activa automáticamente. |
+| `PEY_API_KEY` | Sí | Llave secreta de API de Pey (`Bearer`) para generar cobros en `https://api.pey.mx/codi/qr`. |
+| `PEY_WEBHOOK_SECRET` | **Obligatoria** | Secreto Standard Webhooks de Pey (`whsec_<base64>`). Valida `webhook-id`, `webhook-timestamp` (±300 s) y `webhook-signature` (`v1,<base64>`). |
+| `ADMIN_PIN` | **Obligatoria** | PIN de operador exigido en `X-Admin-Pin`. Tras 5 fallos por IP se bloquea temporalmente (HTTP 429). Vacío solo se tolera en local. |
+| `MQTT_SECRET_TOKEN` | **Obligatoria** | Token compartido con el firmware del ESP32. **No tiene valor por defecto**; debe coincidir con el del firmware. |
+| `ENABLE_SIMULATION` | Opcional | Habilita `POST /api/simular-pago` y su botón. Por defecto `true` en local y `false` en producción (la ruta responde `404`). |
+
+> Si `ENV=production` (o `RENDER=true`) y falta `PEY_WEBHOOK_SECRET`, `ADMIN_PIN` o `MQTT_SECRET_TOKEN`, **la aplicación no arranca**.
 
 ---
 
@@ -96,17 +105,17 @@ Copia `.env.example` o exporta las siguientes variables en tu entorno local o pa
    ```powershell
    # Windows (PowerShell)
    $env:PEY_API_KEY="sk_live_tu_llave_aqui"
-   $env:PEY_WEBHOOK_SECRET="whsec_tu_secreto_aqui"
-   $env:ADMIN_PIN="482913"
-   $env:MQTT_SECRET_TOKEN="tu_token_mqtt_esp32"
+   $env:PEY_WEBHOOK_SECRET="whsec_tu_secreto_base64_aqui"
+   $env:ADMIN_PIN="REEMPLAZA_CON_TU_PIN_SEGURO"
+   $env:MQTT_SECRET_TOKEN="REEMPLAZA_CON_UN_TOKEN_LARGO_Y_ALEATORIO"
    ```
 
    ```bash
    # Linux / macOS
    export PEY_API_KEY="sk_live_tu_llave_aqui"
-   export PEY_WEBHOOK_SECRET="whsec_tu_secreto_aqui"
-   export ADMIN_PIN="482913"
-   export MQTT_SECRET_TOKEN="tu_token_mqtt_esp32"
+   export PEY_WEBHOOK_SECRET="whsec_tu_secreto_base64_aqui"
+   export ADMIN_PIN="REEMPLAZA_CON_TU_PIN_SEGURO"
+   export MQTT_SECRET_TOKEN="REEMPLAZA_CON_UN_TOKEN_LARGO_Y_ALEATORIO"
    ```
 
 4. **Iniciar el servidor:**
@@ -115,7 +124,13 @@ Copia `.env.example` o exporta las siguientes variables en tu entorno local o pa
    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```
 
-5. Abrir `http://localhost:8000` en el navegador para operar la terminal y monitorear la telemetría JSON.
+5. Abrir `http://localhost:8000`, escribir el PIN de operador (solo se conserva en memoria de la pestaña) y operar la terminal.
+
+6. **Pruebas de seguridad:**
+
+   ```bash
+   python -B test_security.py
+   ```
 
 ---
 
@@ -123,17 +138,46 @@ Copia `.env.example` o exporta las siguientes variables en tu entorno local o pa
 
 | Método | Ruta | Descripción |
 | :--- | :--- | :--- |
-| `GET` | `/` | Panel web interactivo de terminal **peypass** (con soporte de `ADMIN_PIN` en `localStorage`) y consola de telemetría. |
-| `GET` | `/health` | Health check ligero para Render / Railway (`status`, `service`, `mqtt_connected`). |
-| `POST` | `/api/generar-cobro` | Protegido por `X-Admin-Pin` (si `ADMIN_PIN` está activo) y rate limit (3 s). Genera un cobro CoDi en Pey (`$0.01 MXN`) y publica la cadena QR al TFT del ESP32 por MQTT (`qos=1`, `retain=False`, `cmd_id`). |
-| `POST` | `/webhook/pey` | Valida firma HMAC-SHA256 (`webhook-signature`), verifica monto e idempotencia (`codi.qr.payment_received`) y acciona la apertura física del torniquete. |
-| `POST` | `/api/simular-pago` | Endpoint de prueba desde el panel protegido por `X-Admin-Pin` para simular un evento de pago confirmado y disparar la orden `ABRIR` sin exponer `PEY_WEBHOOK_SECRET` en el navegador. |
+| `GET` | `/` | Panel web de la terminal **peypass** y consola de telemetría. |
+| `GET` | `/health` | Health check ligero (`status`, `service`, `mqtt_connected`). |
+| `POST` | `/api/generar-cobro` | Requiere `X-Admin-Pin` (si hay `ADMIN_PIN`) y respeta un rate limit de 3 s. Crea el cobro en Pey (`$0.01 MXN`), lo registra como pendiente (TTL 15 min) y publica el QR al TFT por MQTT (`qos=1`, `retain=False`, `cmd_id`). |
+| `POST` | `/webhook/pey` | Con `PEY_WEBHOOK_SECRET`, exige Standard Webhooks (`webhook-id`, `webhook-timestamp` entero ±300 s, `webhook-signature` `v1,<base64>`). Valida el JSON con Pydantic (máx. 64 KB), exige un cobro pendiente vigente (`codiQrId`/`numRef` + monto), lo consume de forma atómica y deduplica por `transactionId` y `webhook-id`. |
+| `POST` | `/api/simular-pago` | Solo si `ENABLE_SIMULATION=true` (si no, `404`). Requiere `X-Admin-Pin` y un cobro pendiente; sigue la misma ruta de procesamiento que el webhook real. |
+
+Las respuestas de pago devuelven `orden_enviada_esp32`: significa que **la orden se publicó en el broker MQTT**, no que la barrera se haya abierto (ver *Alcance de la telemetría*).
 
 ---
 
-## Despliegue en Render / Railway
+## Alcance de la telemetría
+
+El panel y las respuestas JSON distinguen dos cosas que hoy **no** son equivalentes:
+
+| Dato | Qué confirma | Qué NO confirma |
+| :--- | :--- | :--- |
+| `mqtt_rc = 0` / `accion = orden_enviada_esp32` | El broker MQTT aceptó la orden (PUBACK de QoS 1). | Que el ESP32 la haya recibido, validado su token ni movido el servo. |
+| Acuse físico (ACK) | — | **No está implementado todavía**: el firmware no responde por MQTT. |
+
+Mientras no exista el tópico de acuse, el estado verde del panel significa *"pago confirmado y orden enviada"*, no *"barrera abierta"*.
+
+---
+
+## Despliegue en Render
 
 - **Build Command:** `pip install -r requirements.txt`
-- **Start Command:** `uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}` (incluido automáticamente en `Procfile`)
+- **Start Command (real en Render):** `uvicorn main:app --host 0.0.0.0 --port $PORT`
+  (Render define `PORT` automáticamente; el `Procfile` con `${PORT:-8000}` aplica a Railway y plataformas estilo Heroku, Render usa el *Start Command* del panel.)
 - **Health Check Path:** `/health`
-- **Environment Variables:** Configurar `PEY_API_KEY`, `PEY_WEBHOOK_SECRET`, `ADMIN_PIN` y `MQTT_SECRET_TOKEN` en el panel del proveedor cloud.
+- **Environment Variables:** `PEY_API_KEY`, `PEY_WEBHOOK_SECRET`, `ADMIN_PIN`, `MQTT_SECRET_TOKEN` (y opcionalmente `ENV=production`; `RENDER=true` ya existe). Deja `ENABLE_SIMULATION` sin definir o en `false`.
+- **Webhook en Pey:** configura `https://<tu-servicio>.onrender.com/webhook/pey` en el dashboard de Pey.
+
+> El estado de cobros y pagos vive en memoria: ejecuta **una sola instancia/worker** y ten en cuenta que un reinicio descarta los cobros pendientes.
+
+---
+
+## Roadmap a Producción
+
+- [ ] **MQTT con TLS (puerto 8883):** migrar del broker público `broker.hivemq.com:1883` (sin cifrado) a un broker privado con TLS y credenciales por dispositivo; el ESP32 deberá validar el certificado del broker.
+- [ ] **Persistencia en PostgreSQL / Redis:** guardar cobros pendientes, `transactionId` y `webhook-id` procesados para sobrevivir reinicios y permitir varias instancias (hoy son estructuras en memoria).
+- [ ] **Tópico de acuse (ACK) del ESP32:** que el firmware publique p. ej. `.../torniquete_01/ack` con el `cmd_id` recibido y el resultado del servo, para distinguir *orden enviada* de *barrera abierta* y reintentar órdenes sin acuse.
+- [ ] **Rotación de secretos:** rotar `MQTT_SECRET_TOKEN` y actualizar el firmware (`secrets.h`, ignorado por Git) sin recompilar el código del backend.
+- [ ] **Identificación de cliente tras proxy:** el bloqueo de `ADMIN_PIN` usa la IP vista por la aplicación; detrás del proxy de Render conviene validar la cabecera `X-Forwarded-For` de forma segura.

@@ -10,7 +10,15 @@ venv/
 .env
 .env.*
 !.env.example
+secrets.h
+**/secrets.h
 
 # Executables & OS artifacts
 *.exe
 .DS_Store
+
+# Temporales, respaldos y logs
+*.tmp
+*.bak
+*.log
+*.swp

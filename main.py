@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,22 @@ import paho.mqtt.client as mqtt
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
+
+
+def _env_bool(nombre: str, por_defecto: bool) -> bool:
+    valor = os.getenv(nombre)
+    if valor is None or not valor.strip():
+        return por_defecto
+    return valor.strip().lower() in ("1", "true", "yes", "si", "sí", "on")
+
+
+# ================= ENTORNO =================
+ES_PRODUCCION = (
+    os.getenv("ENV", "").strip().lower() == "production"
+    or os.getenv("RENDER", "").strip().lower() == "true"
+)
 
 # ================= CONFIGURACIÓN MQTT (ESP32) =================
 MQTT_BROKER = "broker.hivemq.com"
@@ -28,44 +44,62 @@ MQTT_PORT = 1883
 MQTT_TOPIC = "eduardo_tics_actopan_2026/pey_codi/torniquete_01"
 MQTT_QOS = 1
 
-# Token compartido con el firmware del ESP32. Se lee desde entorno; el valor por defecto
-# solo existe para mantener compatibilidad con el firmware actual y debe rotarse en producción.
-_MQTT_TOKEN_FIRMWARE_LEGADO = "PEY_HACK_9842_SECURE"
-MQTT_SECRET_TOKEN = os.getenv("MQTT_SECRET_TOKEN", _MQTT_TOKEN_FIRMWARE_LEGADO).strip()
-
 # ================= CONFIGURACIÓN PEY Y SEGURIDAD (Exclusivamente desde variables de entorno) =================
 PEY_API_KEY = os.getenv("PEY_API_KEY", "").strip()
 PEY_WEBHOOK_SECRET = os.getenv("PEY_WEBHOOK_SECRET", "").strip()
 ADMIN_PIN = os.getenv("ADMIN_PIN", "").strip()
+# Token compartido con el firmware del ESP32: sin valor por defecto en el código.
+MQTT_SECRET_TOKEN = os.getenv("MQTT_SECRET_TOKEN", "").strip()
+# La simulación de pagos solo se habilita por defecto fuera de producción.
+ENABLE_SIMULATION = _env_bool("ENABLE_SIMULATION", por_defecto=not ES_PRODUCCION)
 PEY_QR_URL = "https://api.pey.mx/codi/qr"
 
+if ES_PRODUCCION:
+    _faltantes = [
+        nombre
+        for nombre, valor in (
+            ("PEY_WEBHOOK_SECRET", PEY_WEBHOOK_SECRET),
+            ("ADMIN_PIN", ADMIN_PIN),
+            ("MQTT_SECRET_TOKEN", MQTT_SECRET_TOKEN),
+        )
+        if not valor
+    ]
+    if _faltantes:
+        raise RuntimeError(
+            "Arranque abortado (producción): faltan variables de entorno obligatorias: "
+            + ", ".join(_faltantes)
+        )
+
 COBRO_MONTO = 0.01
+COBRO_MONTO_DECIMAL = Decimal("0.01")
 RATE_LIMIT_SEGUNDOS = 3.0
-COBRO_TTL_SEGUNDOS = 30 * 60
+COBRO_TTL_SEGUNDOS = 15 * 60
 MAX_PAGOS_PROCESADOS = 500
 WEBHOOK_TOLERANCIA_SEGUNDOS = 300
+MAX_WEBHOOK_BODY_BYTES = 64 * 1024
+PIN_MAX_FALLOS = 5
+PIN_BLOQUEO_SEGUNDOS = 5 * 60
 EVENTO_PAGO_CODI = "codi.qr.payment_received"
-WEBHOOK_SIGNATURE_HEADERS = (
-    "webhook-signature",
-    "svix-signature",
-    "x-webhook-signature",
-    "x-pey-signature",
-    "pey-signature",
-    "signature",
-)
 
-if MQTT_SECRET_TOKEN == _MQTT_TOKEN_FIRMWARE_LEGADO:
-    print("[SEGURIDAD] MQTT_SECRET_TOKEN no definido: usando el token legado del firmware. Rota el token en producción.")
+if not MQTT_SECRET_TOKEN:
+    print("[SEGURIDAD] MQTT_SECRET_TOKEN no definido: el ESP32 rechazará los comandos hasta configurarlo (debe coincidir con el firmware).")
 if not ADMIN_PIN:
     print("[SEGURIDAD] ADMIN_PIN no definido: /api/generar-cobro queda abierto (solo recomendado en local).")
 if not PEY_WEBHOOK_SECRET:
     print("[SEGURIDAD] PEY_WEBHOOK_SECRET no definido: /webhook/pey acepta eventos sin firma (solo recomendado en local).")
+if ENABLE_SIMULATION and ES_PRODUCCION:
+    print("[SEGURIDAD] ENABLE_SIMULATION=true en producción: desactívalo salvo para demos controladas.")
 
 # ================= ESTADO EN MEMORIA =================
-# Idempotencia: últimas MAX_PAGOS_PROCESADOS transacciones (transactionId -> timestamp)
+# Idempotencia: últimas MAX_PAGOS_PROCESADOS transacciones y webhook-id (id -> timestamp)
 pagos_procesados: OrderedDict[str, float] = OrderedDict()
-# Cobros CoDi generados (numRef -> {numRef, amount, created_at, status, ...}), TTL de 30 minutos
+webhooks_procesados: OrderedDict[str, float] = OrderedDict()
+# Cobros CoDi generados (numRef -> {numRef, codiQrId, amount(Decimal), created_at, status, ...}), TTL de 15 minutos.
+# status: COBRO_GENERADO (pendiente) -> PAGO_CONFIRMADO (consumido) -> APERTURA_SOLICITADA
 cobros_activos: dict[str, dict[str, Any]] = {}
+cobros_por_qr: dict[str, str] = {}  # codiQrId -> numRef
+# Intentos fallidos de ADMIN_PIN por IP: ip -> {"fallos": int, "bloqueado_hasta": float}
+pin_fallos: dict[str, dict[str, float]] = {}
 _estado_lock = threading.Lock()
 _ultimo_cobro_ts: float | None = None
 
@@ -160,59 +194,77 @@ def enviar_comando_esp32(payload_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 # ================= HELPERS DE SEGURIDAD =================
+def _ip_cliente(request: Request) -> str:
+    return request.client.host if request.client else "desconocida"
+
+
 def _exigir_admin_pin(request: Request) -> None:
-    """Si ADMIN_PIN está configurado, exige el header X-Admin-Pin coincidente (HTTP 401 si no)."""
+    """Si ADMIN_PIN está configurado, exige X-Admin-Pin. Bloquea temporalmente la IP tras PIN_MAX_FALLOS fallos."""
     if not ADMIN_PIN:
         return
+
+    ip = _ip_cliente(request)
+    ahora = time.time()
+    with _estado_lock:
+        registro = pin_fallos.get(ip)
+        if registro and registro.get("bloqueado_hasta", 0.0) > ahora:
+            espera = math.ceil(registro["bloqueado_hasta"] - ahora)
+            raise HTTPException(
+                status_code=429,
+                detail="Demasiados intentos fallidos. Intenta más tarde.",
+                headers={"Retry-After": str(espera)},
+            )
+
     recibido = (request.headers.get("X-Admin-Pin") or "").strip()
-    if not recibido or not hmac.compare_digest(
+    valido = bool(recibido) and hmac.compare_digest(
         recibido.encode("utf-8"), ADMIN_PIN.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="No autorizado")
+    )
+
+    with _estado_lock:
+        if valido:
+            pin_fallos.pop(ip, None)
+            return
+        registro = pin_fallos.setdefault(ip, {"fallos": 0, "bloqueado_hasta": 0.0})
+        if registro.get("bloqueado_hasta", 0.0) <= ahora:
+            registro["bloqueado_hasta"] = 0.0
+        registro["fallos"] += 1
+        if registro["fallos"] >= PIN_MAX_FALLOS:
+            registro["fallos"] = 0
+            registro["bloqueado_hasta"] = ahora + PIN_BLOQUEO_SEGUNDOS
+            print(f"[SEGURIDAD] IP {ip} bloqueada {PIN_BLOQUEO_SEGUNDOS}s por {PIN_MAX_FALLOS} PIN fallidos")
+        if len(pin_fallos) > 1000:
+            for clave in [k for k, v in pin_fallos.items() if v.get("bloqueado_hasta", 0.0) <= ahora and v["fallos"] == 0]:
+                pin_fallos.pop(clave, None)
+    raise HTTPException(status_code=401, detail="No autorizado")
 
 
-def _extraer_header_firma(request: Request) -> tuple[str | None, str | None]:
-    """Busca la firma del webhook en los encabezados soportados (case-insensitive)."""
-    headers_por_lower = {k.lower(): (k, v) for k, v in request.headers.items()}
-    detectado_vacio: tuple[str, str] | None = None
-    for candidato in WEBHOOK_SIGNATURE_HEADERS:
-        if candidato in headers_por_lower:
-            nombre_original, valor = headers_por_lower[candidato]
-            if valor.strip():
-                return nombre_original, valor
-            if detectado_vacio is None:
-                detectado_vacio = (nombre_original, valor)
-    return detectado_vacio if detectado_vacio is not None else (None, None)
+async def _leer_body_limitado(request: Request, limite: int = MAX_WEBHOOK_BODY_BYTES) -> bytes:
+    """Lee el cuerpo crudo abortando si supera `limite` bytes (HTTP 413)."""
+    declarado = request.headers.get("content-length")
+    if declarado and declarado.isdigit() and int(declarado) > limite:
+        raise HTTPException(status_code=413, detail="Cuerpo demasiado grande")
+    partes: list[bytes] = []
+    total = 0
+    async for fragmento in request.stream():
+        total += len(fragmento)
+        if total > limite:
+            raise HTTPException(status_code=413, detail="Cuerpo demasiado grande")
+        partes.append(fragmento)
+    return b"".join(partes)
 
 
-def _decodificar_base64_seguro(texto: str) -> bytes | None:
-    limpio = texto.strip()
-    if not limpio:
+def _clave_standard_webhooks(secreto: str) -> bytes | None:
+    """Decodifica la llave HMAC de un secreto 'whsec_<base64>'. None si el formato no es válido."""
+    if not secreto.startswith("whsec_"):
         return None
-    padding = "=" * (-len(limpio) % 4)
+    cuerpo = secreto[len("whsec_"):].strip()
+    if not cuerpo:
+        return None
     try:
-        return base64.b64decode(limpio + padding, validate=False)
+        clave = base64.b64decode(cuerpo + "=" * (-len(cuerpo) % 4), validate=True)
     except (binascii.Error, ValueError):
         return None
-
-
-def _claves_standard_webhooks(secreto: str) -> list[bytes]:
-    """Obtiene las llaves binarias candidatas según la especificación Standard Webhooks."""
-    claves: list[bytes] = []
-    if secreto.startswith("whsec_"):
-        parte_b64 = secreto[6:]
-        decodificada = _decodificar_base64_seguro(parte_b64)
-        if decodificada:
-            claves.append(decodificada)
-        if parte_b64:
-            claves.append(parte_b64.encode("utf-8"))
-        claves.append(secreto.encode("utf-8"))
-    else:
-        claves.append(secreto.encode("utf-8"))
-        decodificada = _decodificar_base64_seguro(secreto)
-        if decodificada:
-            claves.append(decodificada)
-    return claves
+    return clave or None
 
 
 def _verificar_standard_webhooks(
@@ -220,131 +272,141 @@ def _verificar_standard_webhooks(
     webhook_id: str | None,
     webhook_timestamp: str | None,
     signature_header: str | None,
-) -> bool:
-    """Valida firmas Standard Webhooks: HMAC-SHA256 en Base64 sobre '{id}.{timestamp}.{raw_body}'."""
-    if not (PEY_WEBHOOK_SECRET and webhook_id and webhook_timestamp and signature_header):
-        return False
+) -> tuple[bool, str]:
+    """Verificación estricta de Standard Webhooks. Devuelve (valida, motivo)."""
+    clave = _clave_standard_webhooks(PEY_WEBHOOK_SECRET)
+    if clave is None:
+        return False, "secreto_invalido"
 
-    wid = webhook_id.strip()
-    wts = webhook_timestamp.strip()
-    if not wid or not wts:
-        return False
+    wid = (webhook_id or "").strip()
+    wts = (webhook_timestamp or "").strip()
+    firma = (signature_header or "").strip()
+    if not wid or not wts or not firma or len(wid) > 256:
+        return False, "header_faltante"
 
-    candidatas_b64: list[bytes] = []
-    for token in signature_header.strip().split():
-        if token.lower().startswith("v1,"):
-            firma_b64 = token[3:].strip()
-            if firma_b64:
-                candidatas_b64.append(firma_b64.encode("utf-8", "replace"))
+    if not re.fullmatch(r"[0-9]{1,12}", wts):
+        return False, "timestamp_invalido"
+    if abs(int(time.time()) - int(wts)) > WEBHOOK_TOLERANCIA_SEGUNDOS:
+        return False, "timestamp_fuera_de_rango"
 
-    if not candidatas_b64:
-        return False
+    candidatas = [t[3:].encode("utf-8", "replace") for t in firma.split() if t.startswith("v1,") and len(t) > 3]
+    if not candidatas:
+        return False, "firma_invalida"
 
-    signed_payload = f"{wid}.{wts}.".encode("utf-8") + raw_body
-    esperadas_b64 = [
-        base64.b64encode(hmac.new(key, signed_payload, hashlib.sha256).digest())
-        for key in _claves_standard_webhooks(PEY_WEBHOOK_SECRET)
-    ]
+    contenido_firmado = f"{wid}.{wts}.".encode("utf-8") + raw_body
+    esperada = base64.b64encode(hmac.new(clave, contenido_firmado, hashlib.sha256).digest())
 
     valida = False
-    for recibida in candidatas_b64:
-        for esperada in esperadas_b64:
-            if hmac.compare_digest(recibida, esperada):
-                valida = True
-    return valida
+    for candidata in candidatas:
+        # Sin cortocircuito: se comparan todas las candidatas en tiempo constante
+        if hmac.compare_digest(candidata, esperada):
+            valida = True
+    return (True, "ok") if valida else (False, "firma_invalida")
 
 
-def _claves_hmac_webhook(secreto: str) -> list[bytes]:
-    """Genera las claves HMAC candidatas (secreto tal cual y sin prefijo 'whsec_' si aplica)."""
-    claves = [secreto.encode("utf-8")]
-    if secreto.startswith("whsec_"):
-        sin_prefijo = secreto[len("whsec_"):]
-        if sin_prefijo:
-            claves.append(sin_prefijo.encode("utf-8"))
-    return claves
+# ================= SANITIZACIÓN DE DATOS DE PEY =================
+_CLAVES_SENSIBLES = {"clabe", "bankcode", "metadata", "account", "accountnumber", "cuenta", "beneficiary"}
 
 
-def _verificar_firma_webhook(raw_body: bytes, header: str | None) -> bool:
-    """Valida la firma del webhook con HMAC-SHA256 sobre el cuerpo crudo.
+def _sanitizar_pey(valor: Any, profundidad: int = 0) -> Any:
+    """Copia el JSON de Pey ocultando clabe/bankCode/metadata, imágenes Base64 y valores demasiado largos."""
+    if profundidad > 8:
+        return "[omitido]"
+    if isinstance(valor, dict):
+        limpio: dict[str, Any] = {}
+        for clave, contenido in valor.items():
+            normal = str(clave).lower().replace("_", "").replace("-", "")
+            limpio[str(clave)] = "[omitido]" if normal in _CLAVES_SENSIBLES else _sanitizar_pey(contenido, profundidad + 1)
+        return limpio
+    if isinstance(valor, list):
+        return [_sanitizar_pey(item, profundidad + 1) for item in valor[:20]]
+    if isinstance(valor, str):
+        if valor.strip().lower().startswith("data:image/"):
+            return "[imagen omitida]"
+        return valor if len(valor) <= 512 else valor[:512] + "…"
+    return valor
 
-    Formatos soportados:
-      - "<hex>"
-      - "v1=<hex>"
-      - "v1,<hex>"
-      - "sha256=<hex>"
-      - "t=<ts>,v1=<hex>"
-      - "t=<ts>,v1,<hex>"
-    """
-    if not header or not PEY_WEBHOOK_SECRET:
-        return False
 
-    timestamp: str | None = None
-    firmas: list[str] = []
-    for token in re.split(r"[,\s]+", header.strip()):
-        if not token:
-            continue
-        if "=" in token:
-            clave, valor = token.split("=", 1)
-            clave = clave.strip().lower()
-            valor = valor.strip()
-            if clave == "t":
-                timestamp = valor
-            elif clave in ("v1", "sha256") and valor:
-                firmas.append(valor)
-        else:
-            if token.lower() in ("v1", "v0", "sha256"):
-                continue
-            firmas.append(token)
+def extraer_codi_qr_id(data: Any) -> str | None:
+    """Busca de forma recursiva un identificador explícito del QR CoDi (codiQrId / qrId) en la respuesta de Pey."""
+    prioridad = ("codiqrid", "qrid")
+    cola: list[Any] = [data]
+    visitados = 0
+    candidatos: dict[str, str] = {}
+    while cola and visitados < 500:
+        nodo = cola.pop(0)
+        visitados += 1
+        if isinstance(nodo, dict):
+            for clave, valor in nodo.items():
+                normal = str(clave).lower().replace("_", "")
+                if normal in prioridad and normal not in candidatos:
+                    if isinstance(valor, (str, int)) and not isinstance(valor, bool) and 0 < len(str(valor)) <= 128:
+                        candidatos[normal] = str(valor).strip()
+                elif isinstance(valor, (dict, list)):
+                    cola.append(valor)
+        elif isinstance(nodo, list):
+            cola.extend(nodo)
+    for nombre in prioridad:
+        if nombre in candidatos:
+            return candidatos[nombre]
+    return None
 
-    if not firmas:
-        return False
 
-    mensajes = [raw_body]
-    if timestamp is not None:
-        if not timestamp:
-            return False
-        try:
-            ts = float(timestamp)
-        except ValueError:
-            return False
-        if ts > 1e12:  # timestamp en milisegundos
-            ts /= 1000.0
-        if abs(time.time() - ts) > WEBHOOK_TOLERANCIA_SEGUNDOS:
-            return False
-        mensajes.insert(0, timestamp.encode("utf-8") + b"." + raw_body)
+# ================= MODELO PYDANTIC DEL WEBHOOK =================
+def _a_texto_opcional(valor: Any) -> Any:
+    if valor is None:
+        return None
+    if isinstance(valor, bool) or not isinstance(valor, (str, int)):
+        raise ValueError("debe ser texto")
+    texto = str(valor).strip()
+    return texto or None
 
-    claves_secretas = _claves_hmac_webhook(PEY_WEBHOOK_SECRET)
-    esperadas = [
-        hmac.new(clave_secreta, mensaje, hashlib.sha256).hexdigest().encode("ascii")
-        for clave_secreta in claves_secretas
-        for mensaje in mensajes
+
+class EventoPagoCodi(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: str
+    amount: Decimal = Field(ge=COBRO_MONTO_DECIMAL, max_digits=12, decimal_places=2, allow_inf_nan=False)
+    transactionId: str = Field(min_length=1, max_length=128)
+    codiQrId: str | None = Field(default=None, max_length=128)
+    numRef: str | None = Field(default=None, max_length=64)
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _amount_numerico(cls, valor: Any) -> Any:
+        if isinstance(valor, bool) or not isinstance(valor, (int, float, str, Decimal)):
+            raise ValueError("amount debe ser numérico")
+        if isinstance(valor, float):
+            # Evita el error binario de float: Decimal(0.01) != Decimal("0.01")
+            return Decimal(repr(valor))
+        return valor
+
+    @field_validator("transactionId", "codiQrId", "numRef", mode="before")
+    @classmethod
+    def _identificadores(cls, valor: Any) -> Any:
+        return _a_texto_opcional(valor)
+
+
+def _errores_pydantic_seguros(exc: ValidationError) -> list[dict[str, str]]:
+    """Resume los errores sin devolver el valor recibido (evita reflejar datos del cliente)."""
+    return [
+        {"campo": ".".join(str(p) for p in e.get("loc", ())), "error": str(e.get("type", "invalido"))}
+        for e in exc.errors()
     ]
 
-    valida = False
-    for firma in firmas:
-        firma_bytes = firma.lower().encode("utf-8", "replace")
-        for esperada in esperadas:
-            # Sin cortocircuito: se comparan todas las combinaciones en tiempo constante
-            if hmac.compare_digest(firma_bytes, esperada):
-                valida = True
-    return valida
+
+def _evento_publico(evento: EventoPagoCodi) -> dict[str, Any]:
+    """Representación mínima y segura del evento para respuestas y logs."""
+    return {
+        "type": evento.type,
+        "amount": str(evento.amount),
+        "transactionId": evento.transactionId,
+        "numRef": evento.numRef,
+        "codiQrId": evento.codiQrId,
+    }
 
 
-def _parsear_monto(valor: Any) -> float | None:
-    if isinstance(valor, bool):
-        return None
-    if isinstance(valor, (int, float)):
-        monto = float(valor)
-    elif isinstance(valor, str):
-        try:
-            monto = float(valor.strip())
-        except ValueError:
-            return None
-    else:
-        return None
-    return monto if math.isfinite(monto) else None
-
-
+# ================= ESTADO DE COBROS Y PAGOS =================
 def _limpiar_cobros_expirados(ahora: float) -> None:
     """Elimina cobros con más de COBRO_TTL_SEGUNDOS. Llamar con _estado_lock adquirido."""
     expirados = [
@@ -352,24 +414,100 @@ def _limpiar_cobros_expirados(ahora: float) -> None:
         if ahora - cobro["created_at"] > COBRO_TTL_SEGUNDOS
     ]
     for ref in expirados:
-        del cobros_activos[ref]
+        cobro = cobros_activos.pop(ref)
+        qr_id = cobro.get("codiQrId")
+        if qr_id:
+            cobros_por_qr.pop(qr_id, None)
 
 
-def _registrar_pago(tx_id: str) -> bool:
-    """Registra el transactionId. Devuelve False si ya había sido procesado."""
+def _generar_num_ref() -> str:
     with _estado_lock:
-        if tx_id in pagos_procesados:
-            return False
-        pagos_procesados[tx_id] = time.time()
-        while len(pagos_procesados) > MAX_PAGOS_PROCESADOS:
-            pagos_procesados.popitem(last=False)
-        return True
+        for _ in range(50):
+            candidato = str(random.randint(10000, 99999))
+            if candidato not in cobros_activos:
+                return candidato
+    return str(random.randint(10000, 99999))
 
 
-def _liberar_pago(tx_id: str) -> None:
-    """Permite reintentar un pago cuya orden de apertura no llegó al broker."""
+def _registrar_cobro(num_ref: str, codi_qr_id: str | None) -> None:
+    """Registra un cobro pendiente (TTL de 15 min) con su monto esperado."""
+    with _estado_lock:
+        ahora = time.time()
+        _limpiar_cobros_expirados(ahora)
+        cobros_activos[num_ref] = {
+            "numRef": num_ref,
+            "codiQrId": codi_qr_id,
+            "amount": COBRO_MONTO_DECIMAL,
+            "created_at": ahora,
+            "status": "COBRO_GENERADO",
+        }
+        if codi_qr_id:
+            cobros_por_qr[codi_qr_id] = num_ref
+
+
+def _buscar_cobro(codi_qr_id: str | None, num_ref: str | None) -> dict[str, Any] | None:
+    """Localiza el cobro por codiQrId y/o numRef con coherencia cruzada. Llamar con _estado_lock adquirido."""
+    if not codi_qr_id and not num_ref:
+        return None
+    cobro = None
+    if codi_qr_id and codi_qr_id in cobros_por_qr:
+        cobro = cobros_activos.get(cobros_por_qr[codi_qr_id])
+    if cobro is None and num_ref:
+        cobro = cobros_activos.get(num_ref)
+    if cobro is None:
+        return None
+    if num_ref and cobro["numRef"] != num_ref:
+        return None
+    if codi_qr_id and cobro.get("codiQrId") and cobro["codiQrId"] != codi_qr_id:
+        return None
+    return cobro
+
+
+def _acotar(registro: OrderedDict[str, float]) -> None:
+    while len(registro) > MAX_PAGOS_PROCESADOS:
+        registro.popitem(last=False)
+
+
+def _reservar_pago(webhook_id: str | None, evento: EventoPagoCodi) -> tuple[str, dict[str, Any] | None]:
+    """Valida duplicados y vínculo con un cobro pendiente, y lo consume de forma atómica.
+
+    Devuelve (resultado, cobro) con resultado in {"ok", "duplicado", "cobro_no_encontrado",
+    "cobro_consumido", "monto_no_coincide"}.
+    """
+    ahora = time.time()
+    with _estado_lock:
+        _limpiar_cobros_expirados(ahora)
+        if webhook_id and webhook_id in webhooks_procesados:
+            return "duplicado", None
+        if evento.transactionId in pagos_procesados:
+            return "duplicado", None
+
+        cobro = _buscar_cobro(evento.codiQrId, evento.numRef)
+        if cobro is None:
+            return "cobro_no_encontrado", None
+        if cobro["status"] != "COBRO_GENERADO":
+            return "cobro_consumido", None
+        if evento.amount != cobro["amount"]:
+            return "monto_no_coincide", None
+
+        cobro.update(status="PAGO_CONFIRMADO", transactionId=evento.transactionId, paid_at=ahora)
+        pagos_procesados[evento.transactionId] = ahora
+        _acotar(pagos_procesados)
+        if webhook_id:
+            webhooks_procesados[webhook_id] = ahora
+            _acotar(webhooks_procesados)
+        return "ok", cobro
+
+
+def _revertir_reserva(webhook_id: str | None, tx_id: str, cobro: dict[str, Any]) -> None:
+    """Deshace la reserva si la orden no llegó al broker, para que el reintento de Pey pueda procesarse."""
     with _estado_lock:
         pagos_procesados.pop(tx_id, None)
+        if webhook_id:
+            webhooks_procesados.pop(webhook_id, None)
+        cobro["status"] = "COBRO_GENERADO"
+        cobro.pop("transactionId", None)
+        cobro.pop("paid_at", None)
 
 
 def _es_cadena_qr_valida(valor: Any) -> bool:
@@ -483,7 +621,7 @@ def health_check():
 # ================= INTERFAZ WEB DE CONTROL =================
 @app.get("/", response_class=HTMLResponse)
 def panel_control():
-    return """
+    html = """
     <!DOCTYPE html>
     <html lang="es">
     <head>
@@ -1019,16 +1157,14 @@ def panel_control():
 
                 <div class="pin-field">
                     <label for="admin-pin">PIN OPERADOR</label>
-                    <input type="password" id="admin-pin" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="••••" aria-label="PIN de operador">
+                    <input type="password" id="admin-pin" autocomplete="off" maxlength="64" placeholder="••••" aria-label="PIN de operador">
                 </div>
 
                 <div class="actions">
                     <button class="btn btn-primary" id="btn-generar" onclick="generarCobro()">
                         <span id="btn-generar-label">Generar Cobro CoDi en TFT</span>
                     </button>
-                    <button class="btn btn-secondary" id="btn-simular" onclick="simularWebhook()">
-                        <span>Simular Webhook de Pago</span>
-                    </button>
+__SIM_BUTTON__
                 </div>
             </section>
 
@@ -1074,20 +1210,11 @@ def panel_control():
             const btnSimular = document.getElementById('btn-simular');
             const pinInput = document.getElementById('admin-pin');
 
-            const PIN_STORAGE_KEY = 'peypass_admin_pin';
             const BTN_GENERAR_TEXTO = 'Generar Cobro CoDi en TFT';
             let peticionEnCurso = false;
             let ultimoNumRef = '';
 
-            try {
-                pinInput.value = localStorage.getItem(PIN_STORAGE_KEY) || '';
-            } catch (e) { /* localStorage no disponible */ }
-
-            pinInput.addEventListener('input', () => {
-                try {
-                    localStorage.setItem(PIN_STORAGE_KEY, pinInput.value.trim());
-                } catch (e) { /* localStorage no disponible */ }
-            });
+            // El PIN se mantiene solo en memoria de la pestaña (no se guarda en localStorage).
 
             function buildHeaders(extra) {
                 const headers = Object.assign({}, extra || {});
@@ -1106,7 +1233,7 @@ def panel_control():
 
             function setButtonsDisabled(disabled) {
                 btnGenerar.disabled = disabled;
-                btnSimular.disabled = disabled;
+                if (btnSimular) btnSimular.disabled = disabled;
             }
 
             function setGateState(state, title, subtitle) {
@@ -1128,8 +1255,14 @@ def panel_control():
             function mostrarError(res, data, contexto) {
                 if (res.status === 401) {
                     setGateState('error', 'PIN DE OPERADOR INVÁLIDO', 'Verifica el PIN e intenta de nuevo');
+                } else if (res.status === 429 && data && typeof data.detail === 'string' && data.detail.indexOf('intentos') !== -1) {
+                    setGateState('error', 'PIN BLOQUEADO TEMPORALMENTE', 'Demasiados intentos fallidos; espera unos minutos');
                 } else if (res.status === 429) {
                     setGateState('error', 'ESPERA UNOS SEGUNDOS', 'Límite de 1 QR cada 3 segundos');
+                } else if (res.status === 409) {
+                    setGateState('error', 'GENERA UN COBRO PRIMERO', 'No hay un cobro CoDi pendiente que simular');
+                } else if (res.status === 404) {
+                    setGateState('error', 'SIMULACIÓN NO DISPONIBLE', 'ENABLE_SIMULATION está desactivado en el servidor');
                 } else if (res.status === 403) {
                     setGateState('error', 'SIMULACIÓN DESHABILITADA', 'Configura ADMIN_PIN en el servidor');
                 } else {
@@ -1188,8 +1321,8 @@ def panel_control():
                     logEl.textContent = JSON.stringify(data, null, 2);
                     updateMetrics(data);
 
-                    if (res.ok && data.accion === 'torniquete_abierto') {
-                        setGateState('granted', 'ACCESO CONCEDIDO · BARRERA ABIERTA', 'Orden ABRIR enviada · ' + txId);
+                    if (res.ok && data.accion === 'orden_enviada_esp32') {
+                        setGateState('granted', 'ACCESO CONCEDIDO · BARRERA ABIERTA', 'Orden ABRIR enviada por MQTT (sin acuse físico) · ' + txId);
                     } else if (res.ok) {
                         setGateState('waiting', 'ESPERANDO PAGO', data.accion || 'Evento procesado');
                     } else {
@@ -1207,6 +1340,14 @@ def panel_control():
     </body>
     </html>
     """
+    if ENABLE_SIMULATION:
+        boton_simular = (
+            '<button class="btn btn-secondary" id="btn-simular" onclick="simularWebhook()">'
+            "<span>Simular Webhook de Pago</span></button>"
+        )
+    else:
+        boton_simular = ""
+    return html.replace("__SIM_BUTTON__", boton_simular)
 
 
 # ================= CREAR COBRO CODI EN PEY =================
@@ -1235,7 +1376,7 @@ async def generar_cobro(request: Request):
                 )
         _ultimo_cobro_ts = ahora_mono
 
-    num_ref = str(random.randint(10000, 99999))
+    num_ref = _generar_num_ref()
     payload_pey = {
         "amount": COBRO_MONTO,
         "concept": f"Pase PeyPass #{num_ref}",
@@ -1252,33 +1393,31 @@ async def generar_cobro(request: Request):
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(PEY_QR_URL, json=payload_pey, headers=headers)
     except httpx.HTTPError as exc:
-        print(f"[PEY] Error de red consultando {PEY_QR_URL}: {exc!r}")
+        print(f"[PEY] Error de red consultando {PEY_QR_URL}: {type(exc).__name__}")
         raise HTTPException(status_code=502, detail="No se pudo contactar la API de Pey")
 
     try:
         data = resp.json()
     except Exception:
-        data = {"raw_text": resp.text}
+        data = {"raw_text": resp.text[:200]}
 
     if resp.status_code >= 400:
-        print(f"[PEY ERROR {resp.status_code}] {json.dumps(data, ensure_ascii=False)}")
+        print(f"[PEY ERROR {resp.status_code}] {json.dumps(_sanitizar_pey(data), ensure_ascii=False)}")
         # 502 para no confundir un 401 de Pey con un PIN de operador inválido
         raise HTTPException(
             status_code=502,
-            detail={"mensaje": "Pey rechazó la solicitud de cobro", "pey_status": resp.status_code, "pey_response": data},
+            detail={
+                "mensaje": "Pey rechazó la solicitud de cobro",
+                "pey_status": resp.status_code,
+                "pey_response": _sanitizar_pey(data),
+            },
         )
 
-    print(f"[PEY RESPONSE] {json.dumps(data, ensure_ascii=False)}")
+    data_segura = _sanitizar_pey(data)
+    print(f"[PEY RESPONSE] {json.dumps(data_segura, ensure_ascii=False)}")
 
-    with _estado_lock:
-        ahora = time.time()
-        _limpiar_cobros_expirados(ahora)
-        cobros_activos[num_ref] = {
-            "numRef": num_ref,
-            "amount": COBRO_MONTO,
-            "created_at": ahora,
-            "status": "COBRO_GENERADO",
-        }
+    codi_qr_id = extraer_codi_qr_id(data)
+    _registrar_cobro(num_ref, codi_qr_id)
 
     qr_string = extraer_cadena_qr(data)
 
@@ -1291,7 +1430,7 @@ async def generar_cobro(request: Request):
             "mqtt_connected": mqtt_client.is_connected(),
             "mqtt_rc": None,
             "qr_length": 0,
-            "pey_response": data,
+            "pey_response": data_segura,
         }
         print(f"[DIAGNOSTICO /api/generar-cobro] {json.dumps(resultado, ensure_ascii=False)}")
         return resultado
@@ -1303,98 +1442,83 @@ async def generar_cobro(request: Request):
         "status": "qr_enviado_a_tft",
         "numRef": num_ref,
         "cobro_status": "COBRO_GENERADO",
+        "codiQrId_detectado": codi_qr_id is not None,
         "cmd_id": diag["cmd_id"],
         "mqtt_connected": diag["mqtt_connected"],
         "mqtt_rc": diag["mqtt_rc"],
         "qr_length": len(qr_string),
-        "pey_response": data,
+        "pey_response": data_segura,
     }
     print(f"[DIAGNOSTICO /api/generar-cobro] {json.dumps(resultado, ensure_ascii=False)}")
     return resultado
 
 
 # ================= PROCESAMIENTO COMÚN DE PAGOS CONFIRMADOS =================
-async def _procesar_evento_pago(body: dict[str, Any], origen: str):
-    print(f"[WEBHOOK PEY RECIBIDO:{origen}] {json.dumps(body, ensure_ascii=False)}")
+def _respuesta_pago(accion: str, evento: EventoPagoCodi | None, **extra: Any) -> dict[str, Any]:
+    resultado: dict[str, Any] = {
+        "recibido": True,
+        "accion": accion,
+        "mqtt_connected": mqtt_client.is_connected(),
+        "mqtt_rc": None,
+        "qr_length": 0,
+    }
+    if evento is not None:
+        resultado["transactionId"] = evento.transactionId
+        resultado["pey_response"] = _evento_publico(evento)
+    resultado.update(extra)
+    return resultado
 
-    tipo_evento = body.get("type", "")
-    if tipo_evento != EVENTO_PAGO_CODI:
-        # 200 para que Pey no reintente eventos que no nos interesan
-        resultado = {
-            "recibido": True,
-            "accion": "evento_ignorado",
-            "type": tipo_evento,
-            "mqtt_connected": mqtt_client.is_connected(),
-            "mqtt_rc": None,
-            "qr_length": 0,
-            "pey_response": body,
-        }
+
+async def _procesar_evento_pago(evento: EventoPagoCodi, origen: str, webhook_id: str | None = None):
+    print(f"[PAGO {origen}] {json.dumps(_evento_publico(evento), ensure_ascii=False)}")
+
+    estado, cobro = _reservar_pago(webhook_id, evento)
+
+    if estado == "duplicado":
+        resultado = _respuesta_pago("duplicado_ignorado", evento)
         print(f"[DIAGNOSTICO /webhook/pey] {json.dumps(resultado, ensure_ascii=False)}")
         return resultado
 
-    monto = _parsear_monto(body.get("amount"))
-    if monto is None or monto < COBRO_MONTO - 1e-9:
-        raise HTTPException(status_code=422, detail="amount inválido: debe ser numérico y >= 0.01")
+    if estado != "ok" or cobro is None:
+        print(
+            f"[PAGO {origen}] rechazado: motivo={estado} "
+            f"numRef_presente={evento.numRef is not None} codiQrId_presente={evento.codiQrId is not None}"
+        )
+        resultado = _respuesta_pago("pago_rechazado", evento, motivo=estado)
+        resultado["recibido"] = False
+        return JSONResponse(status_code=409, content=resultado)
 
-    tx_id = str(body.get("transactionId") or "").strip()
-    if not tx_id:
-        raise HTTPException(status_code=422, detail="transactionId es obligatorio")
-
-    num_ref = str(body.get("numRef") or "").strip()
-
-    if not _registrar_pago(tx_id):
-        resultado = {
-            "recibido": True,
-            "accion": "duplicado_ignorado",
-            "transactionId": tx_id,
-            "mqtt_connected": mqtt_client.is_connected(),
-            "mqtt_rc": None,
-            "qr_length": 0,
-            "pey_response": body,
-        }
-        print(f"[DIAGNOSTICO /webhook/pey] {json.dumps(resultado, ensure_ascii=False)}")
-        return resultado
-
-    with _estado_lock:
-        _limpiar_cobros_expirados(time.time())
-        cobro = cobros_activos.get(num_ref) if num_ref else None
-        if cobro:
-            cobro.update(status="PAGO_CONFIRMADO", transactionId=tx_id, paid_at=time.time())
-
-    # Dispara la apertura física del torniquete, pantalla verde y buzzer
+    # Dispara la orden de apertura (pantalla verde, buzzer y servo en el ESP32)
     try:
         diag = await run_in_threadpool(enviar_comando_esp32, {
             "accion": "ABRIR",
-            "tx_id": tx_id,
-            "monto": monto,
+            "tx_id": evento.transactionId,
+            "monto": float(evento.amount),
         })
     except Exception as exc:
-        print(f"[MQTT] Error publicando ABRIR para {tx_id}: {exc!r}")
+        print(f"[MQTT] Error publicando ABRIR para {evento.transactionId}: {type(exc).__name__}")
         diag = {"mqtt_connected": mqtt_client.is_connected(), "mqtt_rc": -1, "cmd_id": None}
 
-    apertura_ok = diag["mqtt_rc"] == mqtt.MQTT_ERR_SUCCESS
+    orden_ok = diag["mqtt_rc"] == mqtt.MQTT_ERR_SUCCESS
     with _estado_lock:
-        if cobro and apertura_ok:
+        if orden_ok:
             cobro["status"] = "APERTURA_SOLICITADA"
-        cobro_status = cobro["status"] if cobro else None
+        cobro_status = cobro["status"]
 
-    resultado = {
-        "recibido": True,
-        "accion": "torniquete_abierto" if apertura_ok else "apertura_fallida",
-        "transactionId": tx_id,
-        "numRef": num_ref or None,
-        "cobro_status": cobro_status,
-        "cmd_id": diag["cmd_id"],
-        "mqtt_connected": diag["mqtt_connected"],
-        "mqtt_rc": diag["mqtt_rc"],
-        "qr_length": 0,
-        "pey_response": body,
-    }
+    resultado = _respuesta_pago(
+        "orden_enviada_esp32" if orden_ok else "orden_fallida",
+        evento,
+        numRef=cobro["numRef"],
+        cobro_status=cobro_status,
+        cmd_id=diag["cmd_id"],
+        mqtt_connected=diag["mqtt_connected"],
+        mqtt_rc=diag["mqtt_rc"],
+    )
     print(f"[DIAGNOSTICO /webhook/pey] {json.dumps(resultado, ensure_ascii=False)}")
 
-    if not apertura_ok:
-        # Se libera el transactionId para que el reintento de Pey pueda abrir el torniquete
-        _liberar_pago(tx_id)
+    if not orden_ok:
+        # Se libera la reserva para que el reintento de Pey pueda enviar la orden
+        _revertir_reserva(webhook_id, evento.transactionId, cobro)
         return JSONResponse(status_code=503, content=resultado)
     return resultado
 
@@ -1402,29 +1526,23 @@ async def _procesar_evento_pago(body: dict[str, Any], origen: str):
 # ================= WEBHOOK DE CONFIRMACIÓN DE PAGO =================
 @app.post("/webhook/pey")
 async def recibir_webhook_pey(request: Request):
-    raw_body = await request.body()
+    raw_body = await _leer_body_limitado(request)
 
+    webhook_id: str | None = None
     if PEY_WEBHOOK_SECRET:
-        nombre_header, valor_firma = _extraer_header_firma(request)
-        webhook_id = request.headers.get("webhook-id") or request.headers.get("svix-id")
-        webhook_ts = request.headers.get("webhook-timestamp") or request.headers.get("svix-timestamp")
-        firma_ok = _verificar_standard_webhooks(raw_body, webhook_id, webhook_ts, valor_firma) or (
-            _verificar_firma_webhook(raw_body, valor_firma)
+        webhook_id = request.headers.get("webhook-id")
+        firma = request.headers.get("webhook-signature")
+        valida, motivo = _verificar_standard_webhooks(
+            raw_body, webhook_id, request.headers.get("webhook-timestamp"), firma
         )
-        if not firma_ok:
-            nombres_headers = [k.lower() for k in request.headers.keys()]
-            header_detectado = nombre_header.lower() if nombre_header else "ninguno"
-            firma_limpia = (valor_firma or "").strip()
-            firma_len = len(firma_limpia)
-            firma_prefix = firma_limpia[:4] if firma_len > 4 else ("*" * firma_len)
+        if not valida:
             print(
-                f"[WEBHOOK PEY 401] Firma ausente o inválida | "
-                f"headers={nombres_headers} | "
-                f"header_firma={header_detectado} | "
-                f"len={firma_len} | "
-                f"prefix={firma_prefix!r}"
+                f"[WEBHOOK PEY 401] motivo={motivo} | "
+                f"headers={[k.lower() for k in request.headers.keys()]} | "
+                f"webhook_id_presente={bool(webhook_id)} | firma_len={len((firma or '').strip())}"
             )
             raise HTTPException(status_code=401, detail="Firma de webhook inválida")
+        webhook_id = webhook_id.strip()
 
     try:
         body = json.loads(raw_body)
@@ -1433,12 +1551,31 @@ async def recibir_webhook_pey(request: Request):
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON inválido")
 
-    return await _procesar_evento_pago(body, origen="webhook")
+    tipo_evento = body.get("type")
+    if tipo_evento != EVENTO_PAGO_CODI:
+        # 200 para que Pey no reintente eventos que no nos interesan
+        return {
+            "recibido": True,
+            "accion": "evento_ignorado",
+            "type": tipo_evento if isinstance(tipo_evento, str) and len(tipo_evento) <= 64 else None,
+            "mqtt_connected": mqtt_client.is_connected(),
+            "mqtt_rc": None,
+            "qr_length": 0,
+        }
+
+    try:
+        evento = EventoPagoCodi.model_validate(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=_errores_pydantic_seguros(exc))
+
+    return await _procesar_evento_pago(evento, origen="webhook", webhook_id=webhook_id)
 
 
-# ================= SIMULACIÓN DE PAGO DESDE EL PANEL (protegida por ADMIN_PIN) =================
+# ================= SIMULACIÓN DE PAGO DESDE EL PANEL (protegida por ADMIN_PIN y ENABLE_SIMULATION) =================
 @app.post("/api/simular-pago")
 async def simular_pago(request: Request):
+    if not ENABLE_SIMULATION:
+        raise HTTPException(status_code=404, detail="Not Found")
     # El navegador no puede firmar con PEY_WEBHOOK_SECRET; con firma activa solo se permite simular con ADMIN_PIN.
     if PEY_WEBHOOK_SECRET and not ADMIN_PIN:
         raise HTTPException(
@@ -1454,11 +1591,20 @@ async def simular_pago(request: Request):
     if not isinstance(datos, dict):
         datos = {}
 
-    evento = {
-        "type": EVENTO_PAGO_CODI,
-        "amount": datos.get("amount", COBRO_MONTO),
-        "transactionId": str(datos.get("transactionId") or f"SIM-{uuid.uuid4().hex[:8]}"),
-        "numRef": str(datos.get("numRef") or ""),
-        "simulado": True,
-    }
+    num_ref = str(datos.get("numRef") or "").strip()
+    with _estado_lock:
+        cobro = cobros_activos.get(num_ref) if num_ref else None
+        codi_qr_id = cobro.get("codiQrId") if cobro else None
+
+    try:
+        evento = EventoPagoCodi.model_validate({
+            "type": EVENTO_PAGO_CODI,
+            "amount": datos.get("amount", COBRO_MONTO),
+            "transactionId": str(datos.get("transactionId") or f"SIM-{uuid.uuid4().hex[:8]}"),
+            "numRef": num_ref or None,
+            "codiQrId": codi_qr_id,
+        })
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=_errores_pydantic_seguros(exc))
+
     return await _procesar_evento_pago(evento, origen="simulacion")
