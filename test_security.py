@@ -1,4 +1,5 @@
 """Pruebas rápidas de seguridad P0/P1 para main.py (sin red real ni broker MQTT)."""
+import base64
 import hashlib
 import hmac
 import io
@@ -172,6 +173,45 @@ def run_all() -> int:
                        headers={"x-pey-signature": f"v1,{sign(body_whsec, key=raw_secret_no_prefix)}"})
             check("webhook firmado con secreto sin prefijo whsec_ -> 200",
                   r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+            # ---- Standard Webhooks oficial (webhook-id, webhook-timestamp, whsec_<base64>, v1,<base64_44_chars>)
+            raw_key_bytes = b"peypass_standard_webhooks_key_32"
+            std_whsec = "whsec_" + base64.b64encode(raw_key_bytes).decode("ascii")
+            msg_id = "msg_2p9Z8StandardWebhook01"
+            msg_ts = str(int(time.time()))
+            body_std = webhook_body("TX-STD-WEBHOOK-1")
+            signed_content = f"{msg_id}.{msg_ts}.".encode("utf-8") + body_std
+            sig_b64 = base64.b64encode(
+                hmac.new(raw_key_bytes, signed_content, hashlib.sha256).digest()
+            ).decode("utf-8")
+            std_sig_header = f"v1,{sig_b64}"
+            check("Standard Webhooks genera firma v1,<base64> de longitud 47", len(std_sig_header) == 47, len(std_sig_header))
+
+            with patch.object(main, "PEY_WEBHOOK_SECRET", std_whsec):
+                r_std = c.post(
+                    "/webhook/pey",
+                    content=body_std,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Webhook-Id": msg_id,
+                        "Webhook-Timestamp": msg_ts,
+                        "Webhook-Signature": f"v1,{"A" * 43}= {std_sig_header}",
+                    },
+                )
+                check("Standard Webhooks (whsec_<b64> + webhook-id + webhook-timestamp + v1,<b64>) -> 200",
+                      r_std.status_code == 200 and r_std.json()["accion"] == "torniquete_abierto", r_std.text)
+
+                r_std_bad = c.post(
+                    "/webhook/pey",
+                    content=body_std,
+                    headers={
+                        "Content-Type": "application/json",
+                        "webhook-id": msg_id,
+                        "webhook-timestamp": msg_ts,
+                        "webhook-signature": f"v1,{"B" * 43}=",
+                    },
+                )
+                check("Standard Webhooks con firma Base64 inválida -> 401", r_std_bad.status_code == 401, r_std_bad.text)
 
             # ---- diagnóstico seguro en 401 (no expone secreto ni firma completa)
             bad_sig = "v1,deadbeef" + "a" * 56

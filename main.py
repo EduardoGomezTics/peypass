@@ -1,3 +1,5 @@
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -45,6 +47,7 @@ WEBHOOK_TOLERANCIA_SEGUNDOS = 300
 EVENTO_PAGO_CODI = "codi.qr.payment_received"
 WEBHOOK_SIGNATURE_HEADERS = (
     "webhook-signature",
+    "svix-signature",
     "x-webhook-signature",
     "x-pey-signature",
     "pey-signature",
@@ -180,6 +183,75 @@ def _extraer_header_firma(request: Request) -> tuple[str | None, str | None]:
             if detectado_vacio is None:
                 detectado_vacio = (nombre_original, valor)
     return detectado_vacio if detectado_vacio is not None else (None, None)
+
+
+def _decodificar_base64_seguro(texto: str) -> bytes | None:
+    limpio = texto.strip()
+    if not limpio:
+        return None
+    padding = "=" * (-len(limpio) % 4)
+    try:
+        return base64.b64decode(limpio + padding, validate=False)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _claves_standard_webhooks(secreto: str) -> list[bytes]:
+    """Obtiene las llaves binarias candidatas según la especificación Standard Webhooks."""
+    claves: list[bytes] = []
+    if secreto.startswith("whsec_"):
+        parte_b64 = secreto[6:]
+        decodificada = _decodificar_base64_seguro(parte_b64)
+        if decodificada:
+            claves.append(decodificada)
+        if parte_b64:
+            claves.append(parte_b64.encode("utf-8"))
+        claves.append(secreto.encode("utf-8"))
+    else:
+        claves.append(secreto.encode("utf-8"))
+        decodificada = _decodificar_base64_seguro(secreto)
+        if decodificada:
+            claves.append(decodificada)
+    return claves
+
+
+def _verificar_standard_webhooks(
+    raw_body: bytes,
+    webhook_id: str | None,
+    webhook_timestamp: str | None,
+    signature_header: str | None,
+) -> bool:
+    """Valida firmas Standard Webhooks: HMAC-SHA256 en Base64 sobre '{id}.{timestamp}.{raw_body}'."""
+    if not (PEY_WEBHOOK_SECRET and webhook_id and webhook_timestamp and signature_header):
+        return False
+
+    wid = webhook_id.strip()
+    wts = webhook_timestamp.strip()
+    if not wid or not wts:
+        return False
+
+    candidatas_b64: list[bytes] = []
+    for token in signature_header.strip().split():
+        if token.lower().startswith("v1,"):
+            firma_b64 = token[3:].strip()
+            if firma_b64:
+                candidatas_b64.append(firma_b64.encode("utf-8", "replace"))
+
+    if not candidatas_b64:
+        return False
+
+    signed_payload = f"{wid}.{wts}.".encode("utf-8") + raw_body
+    esperadas_b64 = [
+        base64.b64encode(hmac.new(key, signed_payload, hashlib.sha256).digest())
+        for key in _claves_standard_webhooks(PEY_WEBHOOK_SECRET)
+    ]
+
+    valida = False
+    for recibida in candidatas_b64:
+        for esperada in esperadas_b64:
+            if hmac.compare_digest(recibida, esperada):
+                valida = True
+    return valida
 
 
 def _claves_hmac_webhook(secreto: str) -> list[bytes]:
@@ -1334,7 +1406,12 @@ async def recibir_webhook_pey(request: Request):
 
     if PEY_WEBHOOK_SECRET:
         nombre_header, valor_firma = _extraer_header_firma(request)
-        if not _verificar_firma_webhook(raw_body, valor_firma):
+        webhook_id = request.headers.get("webhook-id") or request.headers.get("svix-id")
+        webhook_ts = request.headers.get("webhook-timestamp") or request.headers.get("svix-timestamp")
+        firma_ok = _verificar_standard_webhooks(raw_body, webhook_id, webhook_ts, valor_firma) or (
+            _verificar_firma_webhook(raw_body, valor_firma)
+        )
+        if not firma_ok:
             nombres_headers = [k.lower() for k in request.headers.keys()]
             header_detectado = nombre_header.lower() if nombre_header else "ninguno"
             firma_limpia = (valor_firma or "").strip()
