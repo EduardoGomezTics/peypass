@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -42,6 +43,13 @@ COBRO_TTL_SEGUNDOS = 30 * 60
 MAX_PAGOS_PROCESADOS = 500
 WEBHOOK_TOLERANCIA_SEGUNDOS = 300
 EVENTO_PAGO_CODI = "codi.qr.payment_received"
+WEBHOOK_SIGNATURE_HEADERS = (
+    "webhook-signature",
+    "x-webhook-signature",
+    "x-pey-signature",
+    "pey-signature",
+    "signature",
+)
 
 if MQTT_SECRET_TOKEN == _MQTT_TOKEN_FIRMWARE_LEGADO:
     print("[SEGURIDAD] MQTT_SECRET_TOKEN no definido: usando el token legado del firmware. Rota el token en producción.")
@@ -160,38 +168,69 @@ def _exigir_admin_pin(request: Request) -> None:
         raise HTTPException(status_code=401, detail="No autorizado")
 
 
+def _extraer_header_firma(request: Request) -> tuple[str | None, str | None]:
+    """Busca la firma del webhook en los encabezados soportados (case-insensitive)."""
+    headers_por_lower = {k.lower(): (k, v) for k, v in request.headers.items()}
+    detectado_vacio: tuple[str, str] | None = None
+    for candidato in WEBHOOK_SIGNATURE_HEADERS:
+        if candidato in headers_por_lower:
+            nombre_original, valor = headers_por_lower[candidato]
+            if valor.strip():
+                return nombre_original, valor
+            if detectado_vacio is None:
+                detectado_vacio = (nombre_original, valor)
+    return detectado_vacio if detectado_vacio is not None else (None, None)
+
+
+def _claves_hmac_webhook(secreto: str) -> list[bytes]:
+    """Genera las claves HMAC candidatas (secreto tal cual y sin prefijo 'whsec_' si aplica)."""
+    claves = [secreto.encode("utf-8")]
+    if secreto.startswith("whsec_"):
+        sin_prefijo = secreto[len("whsec_"):]
+        if sin_prefijo:
+            claves.append(sin_prefijo.encode("utf-8"))
+    return claves
+
+
 def _verificar_firma_webhook(raw_body: bytes, header: str | None) -> bool:
-    """Valida webhook-signature con HMAC-SHA256 sobre el cuerpo crudo.
+    """Valida la firma del webhook con HMAC-SHA256 sobre el cuerpo crudo.
 
     Formatos soportados:
       - "<hex>"
       - "v1=<hex>"
-      - "t=<timestamp>,v1=<hex>"  (firma sobre "<timestamp>.<raw_body>" o sobre raw_body,
-                                    con tolerancia de WEBHOOK_TOLERANCIA_SEGUNDOS)
+      - "v1,<hex>"
+      - "sha256=<hex>"
+      - "t=<ts>,v1=<hex>"
+      - "t=<ts>,v1,<hex>"
     """
     if not header or not PEY_WEBHOOK_SECRET:
         return False
 
     timestamp: str | None = None
     firmas: list[str] = []
-    for parte in (p.strip() for p in header.split(",")):
-        if not parte:
+    for token in re.split(r"[,\s]+", header.strip()):
+        if not token:
             continue
-        if "=" in parte:
-            clave, valor = parte.split("=", 1)
+        if "=" in token:
+            clave, valor = token.split("=", 1)
             clave = clave.strip().lower()
+            valor = valor.strip()
             if clave == "t":
-                timestamp = valor.strip()
-            elif clave in ("v1", "sha256"):
-                firmas.append(valor.strip())
+                timestamp = valor
+            elif clave in ("v1", "sha256") and valor:
+                firmas.append(valor)
         else:
-            firmas.append(parte)
+            if token.lower() in ("v1", "v0", "sha256"):
+                continue
+            firmas.append(token)
 
     if not firmas:
         return False
 
     mensajes = [raw_body]
     if timestamp is not None:
+        if not timestamp:
+            return False
         try:
             ts = float(timestamp)
         except ValueError:
@@ -202,9 +241,10 @@ def _verificar_firma_webhook(raw_body: bytes, header: str | None) -> bool:
             return False
         mensajes.insert(0, timestamp.encode("utf-8") + b"." + raw_body)
 
-    clave_secreta = PEY_WEBHOOK_SECRET.encode("utf-8")
+    claves_secretas = _claves_hmac_webhook(PEY_WEBHOOK_SECRET)
     esperadas = [
         hmac.new(clave_secreta, mensaje, hashlib.sha256).hexdigest().encode("ascii")
+        for clave_secreta in claves_secretas
         for mensaje in mensajes
     ]
 
@@ -1293,8 +1333,20 @@ async def recibir_webhook_pey(request: Request):
     raw_body = await request.body()
 
     if PEY_WEBHOOK_SECRET:
-        if not _verificar_firma_webhook(raw_body, request.headers.get("webhook-signature")):
-            print("[WEBHOOK PEY] Firma ausente o inválida: petición rechazada")
+        nombre_header, valor_firma = _extraer_header_firma(request)
+        if not _verificar_firma_webhook(raw_body, valor_firma):
+            nombres_headers = [k.lower() for k in request.headers.keys()]
+            header_detectado = nombre_header.lower() if nombre_header else "ninguno"
+            firma_limpia = (valor_firma or "").strip()
+            firma_len = len(firma_limpia)
+            firma_prefix = firma_limpia[:4] if firma_len > 4 else ("*" * firma_len)
+            print(
+                f"[WEBHOOK PEY 401] Firma ausente o inválida | "
+                f"headers={nombres_headers} | "
+                f"header_firma={header_detectado} | "
+                f"len={firma_len} | "
+                f"prefix={firma_prefix!r}"
+            )
             raise HTTPException(status_code=401, detail="Firma de webhook inválida")
 
     try:

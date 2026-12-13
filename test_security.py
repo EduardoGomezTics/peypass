@@ -1,9 +1,11 @@
 """Pruebas rápidas de seguridad P0/P1 para main.py (sin red real ni broker MQTT)."""
 import hashlib
 import hmac
+import io
 import json
 import sys
 import time
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -37,9 +39,9 @@ def pey_mock(qr='{"TYP":20,"v":{"DEV":"ABC"},"AMO":0.01}'):
     return client
 
 
-def sign(body: bytes, ts: str | None = None) -> str:
+def sign(body: bytes, ts: str | None = None, key: str = SECRET) -> str:
     msg = (ts.encode() + b"." + body) if ts else body
-    return hmac.new(SECRET.encode(), msg, hashlib.sha256).hexdigest()
+    return hmac.new(key.encode(), msg, hashlib.sha256).hexdigest()
 
 
 def webhook_body(tx="TX-1", amount=0.01, num_ref=""):
@@ -146,6 +148,45 @@ def run_all() -> int:
             body3 = webhook_body("TX-TS-OLD")
             r = c.post("/webhook/pey", content=body3, headers={"webhook-signature": f"t={old_ts},v1={sign(body3, old_ts)}"})
             check("webhook timestamp vencido -> 401", r.status_code == 401, r.text)
+
+            # ---- variantes de formato y headers (v1,<hex>, t=<ts>,v1,<hex>, sha256=<hex>, x-pey-signature, etc.)
+            body_v1c = webhook_body("TX-V1-COMMA")
+            r = c.post("/webhook/pey", content=body_v1c, headers={"X-Pey-Signature": f"v1,{sign(body_v1c)}"})
+            check("webhook X-Pey-Signature con formato v1,<hex> -> 200",
+                  r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+            body_tsv1c = webhook_body("TX-TS-V1-COMMA")
+            r = c.post("/webhook/pey", content=body_tsv1c, headers={"x-webhook-signature": f"t={ts},v1,{sign(body_tsv1c, ts)}"})
+            check("webhook x-webhook-signature con formato t=<ts>,v1,<hex> -> 200",
+                  r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+            body_sha = webhook_body("TX-SHA256")
+            r = c.post("/webhook/pey", content=body_sha, headers={"pey-signature": f"sha256={sign(body_sha)}"})
+            check("webhook pey-signature con formato sha256=<hex> -> 200",
+                  r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+            # ---- secreto con prefijo whsec_ firmado con la cadena sin prefijo
+            raw_secret_no_prefix = SECRET.removeprefix("whsec_")
+            body_whsec = webhook_body("TX-WHSEC-NOPREFIX")
+            r = c.post("/webhook/pey", content=body_whsec,
+                       headers={"x-pey-signature": f"v1,{sign(body_whsec, key=raw_secret_no_prefix)}"})
+            check("webhook firmado con secreto sin prefijo whsec_ -> 200",
+                  r.status_code == 200 and r.json()["accion"] == "torniquete_abierto", r.text)
+
+            # ---- diagnóstico seguro en 401 (no expone secreto ni firma completa)
+            bad_sig = "v1,deadbeef" + "a" * 56
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                r_bad = c.post("/webhook/pey", content=body_whsec, headers={"X-Pey-Signature": bad_sig})
+            diag_out = buf.getvalue()
+            check("diagnóstico 401 registra header, len y prefijo sin exponer firma ni secreto",
+                  r_bad.status_code == 401
+                  and "header_firma=x-pey-signature" in diag_out
+                  and f"len={len(bad_sig)}" in diag_out
+                  and "prefix='v1,d'" in diag_out
+                  and bad_sig not in diag_out
+                  and SECRET not in diag_out
+                  and raw_secret_no_prefix not in diag_out, diag_out)
 
             # ---- validaciones de payload
             for name, payload, code in [
