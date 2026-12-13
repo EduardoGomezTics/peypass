@@ -6,7 +6,7 @@
 
 **PeyPass** es una plataforma IoT + Fintech de acceso físico automatizado (*Pay-to-Enter*) desarrollada para el **Hackatón México 2026**. Permite cobrar tarifas de acceso sin comisiones (**0% comisión · liquidación inmediata vía CoDi / Banxico**) integrando la API y Webhooks de **Pey** con un torniquete físico gobernado por un **ESP32** (pantalla TFT con QR dinámico, servomotor de barrera y alerta sonora buzzer) a través de **MQTT**.
 
-**Hardware de referencia:** módulo **ESP32-32U** (ESP32-WROOM-32U, antena externa) con pantalla TFT, servomotor y buzzer.
+**Hardware de referencia:** módulo **ESP32-32U** (ESP32-WROOM-32U, antena externa) con pantalla TFT, servomotor y buzzer (ver pinout y sketch en [`firmware/README.md`](firmware/README.md)).
 
 ---
 
@@ -46,6 +46,10 @@ sequenceDiagram
 
 ```text
 pey/
+├── firmware/
+│   ├── peypass_esp32.ino    # Sketch C++ para ESP32-WROOM-32U (TFT + Servo + Buzzer)
+│   ├── secrets.example.h    # Plantilla sin credenciales reales (copiar a secrets.h)
+│   └── README.md            # Pinout, librerías y configuración de TFT_eSPI
 ├── static/
 │   ├── favicon.svg          # Isotipo vectorial (squircle oscuro)
 │   ├── logo-full-dark.svg   # Imagotipo horizontal para interfaz oscura
