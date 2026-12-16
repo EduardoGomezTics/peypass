@@ -34,24 +34,33 @@
 
 ```mermaid
 sequenceDiagram
-    actor Usuario
-    participant Panel as Panel Web / Terminal
-    participant API as FastAPI (peypass-api)
-    participant Pey as API & Webhooks Pey (CoDi)
+    autonumber
+    participant Web as Panel Web (PIN)
+    participant API as FastAPI Backend
+    participant Pey as API Pey / CoDi
     participant MQTT as Broker MQTT (QoS 1)
-    participant ESP32 as ESP32-32U (TFT + Servo + Buzzer)
+    participant IoT as ESP32-32U (TFT + Servo)
 
-    Panel->>API: POST /api/generar-cobro (X-Admin-Pin)
-    API->>Pey: POST https://api.pey.mx/codi/qr ($0.01 MXN)
-    Pey-->>API: JSON con cadena CoDi QR (+ codiQrId)
-    API->>API: Registra cobro pendiente (numRef, codiQrId, monto, TTL 15 min)
-    API->>MQTT: Publish NUEVO_QR (qr_data)
-    MQTT-->>ESP32: Renderiza QR dinámico en pantalla TFT
-    Usuario->>ESP32: Escanea QR CoDi con su app bancaria
-    Pey->>API: POST /webhook/pey (Standard Webhooks firmado)
-    API->>API: Valida firma, JSON (Pydantic) y consume el cobro de forma atómica
-    API->>MQTT: Publish ABRIR (tx_id, monto, cmd_id)
-    MQTT-->>ESP32: Pantalla verde + Buzzer + Apertura de Servo
+    rect rgba(56, 189, 248, 0.12)
+        Note over Web,IoT: Fase 1 · Generación de Cobro CoDi
+        Web->>API: POST /api/generar-cobro (X-Admin-Pin)
+        API->>Pey: POST /codi/qr ($0.01 MXN)
+        Pey-->>API: JSON (qrString + numRef + codiQrId)
+        API->>API: Registra cobro pendiente (TTL 15 min)
+        API->>MQTT: Publish NUEVO_QR (qr_data + token)
+        MQTT->>IoT: Entrega mensaje QoS 1
+        IoT->>IoT: Renderiza QR nativo en TFT + 1 pitido
+    end
+
+    rect rgba(0, 200, 117, 0.12)
+        Note over Web,IoT: Fase 2 · Pago Bancario y Apertura Física
+        Note over IoT: Cliente escanea QR en TFT<br/>y paga en su App Bancaria
+        Pey->>API: POST /webhook/pey (Standard Webhooks HMAC-SHA256)
+        API->>API: Valida firma, ventana ±300s y consume numRef
+        API->>MQTT: Publish ABRIR (tx_id, monto, cmd_id)
+        MQTT->>IoT: Entrega orden autenticada
+        IoT->>IoT: Pantalla verde + Buzzer + Servo 90° (4s)
+    end
 ```
 
 ### Componentes principales
