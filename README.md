@@ -4,9 +4,29 @@
   <img src="static/logo-full-light.svg" alt="peypass" width="280">
 </p>
 
-**PeyPass** es una plataforma IoT + Fintech de acceso físico automatizado (*Pay-to-Enter*) desarrollada para el **Hackatón México 2026**. Permite cobrar tarifas de acceso sin comisiones (**0% comisión · liquidación inmediata vía CoDi / Banxico**) integrando la API y Webhooks de **Pey** con un torniquete físico gobernado por un **ESP32** (pantalla TFT con QR dinámico, servomotor de barrera y alerta sonora buzzer) a través de **MQTT**.
+<p align="center">
+  <strong>Hackatón México 2026</strong> · Infraestructura Fintech + IoT para microcobros presenciales sin comisión<br>
+  <a href="https://youtu.be/lcoNMv_6Wts">Video Demo (01:59)</a> ·
+  <a href="https://peypass.onrender.com">Panel en Producción</a> ·
+  <a href="firmware/README.md">Documentación de Firmware ESP32</a>
+</p>
 
-**Hardware de referencia:** módulo **ESP32-32U** (ESP32-WROOM-32U, antena externa) con pantalla TFT, servomotor y buzzer (ver pinout y sketch en [`firmware/README.md`](firmware/README.md)).
+**PeyPass** es una plataforma IoT + Fintech de acceso físico automatizado (*Pay-to-Enter*) desarrollada para el **Hackatón México 2026**. Permite cobrar tarifas de acceso y microtransacciones presenciales sin comisiones (**0% comisión · liquidación inmediata 24/7 vía CoDi / Banxico**) integrando la API y Webhooks firmados de **Pey** con un torniquete físico gobernado por un **ESP32-32U** (pantalla TFT con QR dinámico, servomotor de barrera y alerta sonora buzzer) a través de **MQTT**.
+
+* **Problema que resuelve:** En accesos de bajo monto (sanitarios públicos, estacionamientos, transporte local, torniquetes de recintos), las terminales bancarias tradicionales cobran comisiones fijas + porcentaje que absorben gran parte del ingreso, mientras que el manejo de efectivo genera fugas, costos de recolección y fricción por falta de cambio.
+* **Propuesta de valor:** Sustituir monederos mecánicos y TPV costosas por un nodo IoT de bajo costo conectado a **Pey + CoDi**, donde cada acceso genera un QR único en pantalla TFT y libera la barrera física en segundos tras validar criptográficamente la liquidación interbancaria.
+* **Hardware de referencia:** módulo **ESP32-32U** (ESP32-WROOM-32U, antena externa, pantalla TFT SPI 3.5" ILI9488, servomotor SG90 y buzzer activo — ver pinout y sketch en [`firmware/README.md`](firmware/README.md)).
+
+---
+
+## Demostración en Producción
+
+[![Ver Demo de PeyPass en Producción](./assets/peypass-demo.jpg)](https://youtu.be/lcoNMv_6Wts)
+
+> **Video Demo (01:59 min):** [Ver demostración completa de extremo a extremo en YouTube](https://youtu.be/lcoNMv_6Wts) — Incluye problemática, arquitectura, generación de QR CoDi desde el panel web, pago real de `$0.01 MXN` desde app bancaria, validación criptográfica `HMAC-SHA256` (`200 OK`) en Render y apertura física del torniquete.
+
+* **Aplicación en producción:** [https://peypass.onrender.com](https://peypass.onrender.com)
+* **Nota para evaluación del Jurado:** La emisión de cobros en el panel web está protegida con `ADMIN_PIN` de operador para evitar la generación no autorizada de códigos QR productivos. El flujo completo de extremo a extremo con pago real está documentado en el video demo.
 
 ---
 
@@ -36,9 +56,9 @@ sequenceDiagram
 
 ### Componentes principales
 - **Backend & Panel Web (`main.py`):** Servicio asíncrono en **FastAPI** con `lifespan`, reconexión automática MQTT y extracción recursiva del payload CoDi (filtrando imágenes `data:image/` Base64 para proteger el buffer del microcontrolador).
-- **Seguridad:** arranque seguro en producción, `ADMIN_PIN` con bloqueo por intentos fallidos, rate limit de 3 s, webhooks **Standard Webhooks** estrictos, validación con **Pydantic** (`Decimal`), límite de 64 KB, vínculo atómico *un pago = un QR* y logs/respuestas sanitizados (sin `clabe`, `bankCode` ni `metadata`).
-- **Identidad Visual (`static/`):** Activos vectoriales SVG (`favicon.svg`, `logo-full-dark.svg`, `logo-full-light.svg`) servidos desde `/static`.
-- **Hardware IoT (ESP32-32U):** Suscrito al tópico MQTT con QoS 1 para renderizar el QR CoDi en pantalla TFT y accionar el servomotor y buzzer al recibir la orden `ABRIR`.
+- **Seguridad:** arranque seguro en producción, `ADMIN_PIN` con bloqueo por intentos fallidos, rate limit de 3 s, webhooks **Standard Webhooks** estrictos (`HMAC-SHA256`), validación con **Pydantic** (`Decimal`), límite de 64 KB, vínculo atómico *un pago = un QR* y logs/respuestas sanitizados (sin `clabe`, `bankCode` ni `metadata`).
+- **Identidad Visual (`static/` y `assets/`):** Activos vectoriales SVG (`favicon.svg`, `logo-full-dark.svg`, `logo-full-light.svg`) servidos desde `/static` y miniatura oficial del demo en `assets/peypass-demo.jpg`.
+- **Hardware IoT (`firmware/` · ESP32-32U):** Suscrito al tópico MQTT con QoS 1, validación de token compartido e idempotencia por `cmd_id` / `tx_id` para renderizar el QR CoDi de forma nativa en pantalla TFT y accionar el servomotor y buzzer al recibir la orden `ABRIR`.
 
 ---
 
@@ -46,6 +66,8 @@ sequenceDiagram
 
 ```text
 pey/
+├── assets/
+│   └── peypass-demo.jpg     # Miniatura oficial del video demo en producción
 ├── firmware/
 │   ├── peypass_esp32.ino    # Sketch C++ para ESP32-WROOM-32U (TFT + Servo + Buzzer)
 │   ├── secrets.example.h    # Plantilla sin credenciales reales (copiar a secrets.h)
@@ -58,9 +80,9 @@ pey/
 ├── .gitignore               # Reglas de exclusión para Git
 ├── main.py                  # Aplicación FastAPI + Cliente MQTT + UI Web
 ├── Procfile                 # Comando de arranque (Railway / Heroku-style)
-├── README.md                # Documentación del proyecto
+├── README.md                # Documentación principal del proyecto
 ├── requirements.txt         # Dependencias de producción
-└── test_security.py         # Suite de pruebas de seguridad (sin red ni broker real)
+└── test_security.py         # Suite de pruebas de seguridad (74 verificaciones)
 ```
 
 ---
@@ -130,7 +152,7 @@ Copia `.env.example` o exporta estas variables en tu entorno local o en el panel
 
 5. Abrir `http://localhost:8000`, escribir el PIN de operador (solo se conserva en memoria de la pestaña) y operar la terminal.
 
-6. **Pruebas de seguridad:**
+6. **Ejecutar la suite de pruebas de seguridad (74 comprobaciones):**
 
    ```bash
    python -B test_security.py
@@ -167,12 +189,13 @@ Mientras no exista el tópico de acuse, el estado verde del panel significa *"pa
 
 ## Despliegue en Render
 
+- **URL productiva:** [https://peypass.onrender.com](https://peypass.onrender.com)
 - **Build Command:** `pip install -r requirements.txt`
 - **Start Command (real en Render):** `uvicorn main:app --host 0.0.0.0 --port $PORT`
   (Render define `PORT` automáticamente; el `Procfile` con `${PORT:-8000}` aplica a Railway y plataformas estilo Heroku, Render usa el *Start Command* del panel.)
 - **Health Check Path:** `/health`
 - **Environment Variables:** `PEY_API_KEY`, `PEY_WEBHOOK_SECRET`, `ADMIN_PIN`, `MQTT_SECRET_TOKEN` (y opcionalmente `ENV=production`; `RENDER=true` ya existe). Deja `ENABLE_SIMULATION` sin definir o en `false`.
-- **Webhook en Pey:** configura `https://<tu-servicio>.onrender.com/webhook/pey` en el dashboard de Pey.
+- **Webhook en Pey:** `https://peypass.onrender.com/webhook/pey` configurado en el dashboard de Pey.
 
 > El estado de cobros y pagos vive en memoria: ejecuta **una sola instancia/worker** y ten en cuenta que un reinicio descarta los cobros pendientes.
 
